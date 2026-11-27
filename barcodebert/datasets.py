@@ -41,6 +41,22 @@ class KmerTokenizer(object):
         return tokens, att_mask
 
 
+def build_kmer_tokenizer(k_mer, stride, max_len, *, use_cls_token=False, tokenize_n_nucleotide=False):
+    """Build a k-mer tokenizer with the vocabulary order used during training."""
+    from torchtext.vocab import vocab as build_vocab
+
+    specials = ["[MASK]", "[UNK]"]
+    if use_cls_token:
+        specials.append("[CLS]")
+    alphabet = "ACGTN" if tokenize_n_nucleotide else "ACGT"
+    kmers = ["".join(bases) for bases in product(alphabet, repeat=k_mer)]
+    if tokenize_n_nucleotide:
+        kmers.sort(key=lambda kmer: "N" in kmer)
+    vocabulary = build_vocab(dict.fromkeys(kmers, 1), specials=specials)
+    vocabulary.set_default_index(vocabulary["[UNK]"])
+    return KmerTokenizer(k_mer, vocabulary, stride=stride, padding=True, max_len=max_len)
+
+
 class BPETokenizer(object):
     def __init__(self, padding=False, max_tokenized_len=128, bpe_path=None):
         self.padding = padding
@@ -131,42 +147,15 @@ class DNADataset(Dataset):
             raise NotImplementedError(f"Dataset {dataset_format} not supported.")
 
         if tokenizer == "kmer":
-            # Vocabulary
-            base_pairs = "ACGT"
-            if use_cls_token:
-                self.special_tokens = ["[MASK]", "[UNK]", "[CLS]"]  # Token IDs: 0=[MASK], 1=[UNK], 2=[CLS]
-                self.CLS_TOKEN_ID = 2  # [CLS] is at index 2
-            else:
-                self.special_tokens = ["[MASK]", "[UNK]"]
-
-            UNK_TOKEN = "[UNK]"
-
-            if tokenize_n_nucleotide:
-                # Encode kmers which contain N differently depending on where it is
-                base_pairs += "N"
-            kmers = ["".join(kmer) for kmer in product(base_pairs, repeat=self.k_mer)]
-
-            # Separate between good (idx < 4**k) and bad k-mers (idx > 4**k) for prediction
-            if tokenize_n_nucleotide:
-                prediction_kmers = []
-                other_kmers = []
-                for kmer in kmers:
-                    if "N" in kmer:
-                        other_kmers.append(kmer)
-                    else:
-                        prediction_kmers.append(kmer)
-
-                kmers = prediction_kmers + other_kmers
-
-            from torchtext.vocab import vocab as build_vocab_from_dict
-
-            kmer_dict = dict.fromkeys(kmers, 1)
-            self.vocab = build_vocab_from_dict(kmer_dict, specials=self.special_tokens)
-            self.vocab.set_default_index(self.vocab[UNK_TOKEN])
-            self.vocab_size = len(self.vocab)
-            self.tokenizer = KmerTokenizer(
-                self.k_mer, self.vocab, stride=self.stride, padding=True, max_len=self.max_len
+            self.tokenizer = build_kmer_tokenizer(
+                self.k_mer, self.stride, self.max_len,
+                use_cls_token=use_cls_token, tokenize_n_nucleotide=tokenize_n_nucleotide,
             )
+            self.vocab = self.tokenizer.vocabulary_mapper
+            self.special_tokens = self.vocab.get_itos()[:3 if use_cls_token else 2]
+            if use_cls_token:
+                self.CLS_TOKEN_ID = self.vocab["[CLS]"]
+            self.vocab_size = len(self.vocab)
         elif tokenizer == "bpe":
             self.tokenizer = BPETokenizer(padding=True, max_tokenized_len=self.max_len, bpe_path=bpe_path)
             self.vocab_size = self.tokenizer.bpe.vocab_size
@@ -314,11 +303,9 @@ class DNADataset(Dataset):
             self.labels = mapped.tolist()
 
             n_unknown = int((~known_mask).sum())
-            print(
-                f"[DNADataset][ITS-5M] {n_before} sequences total, "
-                f"{n_unknown} with unknown '{taxonomic_level}' label (mapped to -1), "
-                f"{self.num_labels} known classes."
-            )
+            print(f"[DNADataset][ITS-5M] {n_before} sequences total, "
+                  f"{n_unknown} with unknown '{taxonomic_level}' label (mapped to -1), "
+                  f"{self.num_labels} known classes.")
 
             # Populate taxonomy_labels for jumbo taxonomy classification.
             # Uses the same column requested via return_taxonomy_level (typically "genus").
@@ -334,13 +321,12 @@ class DNADataset(Dataset):
                     _, tax_label_set = pd.factorize(known_tax_vals, sort=True)
                     tax_label2id = {lab: i for i, lab in enumerate(tax_label_set)}
                     self.taxonomy_labels = [
-                        tax_label2id.get(v, -1) if tax_known[i] else -1 for i, v in enumerate(tax_col)
+                        tax_label2id.get(v, -1) if tax_known[i] else -1
+                        for i, v in enumerate(tax_col)
                     ]
                 n_tax_known = sum(1 for t in self.taxonomy_labels if t >= 0)
-                print(
-                    f"[DNADataset][ITS-5M] Taxonomy labels ('{self.return_taxonomy_level}'): "
-                    f"{n_tax_known} known, {len(self.taxonomy_labels) - n_tax_known} unknown (-1)."
-                )
+                print(f"[DNADataset][ITS-5M] Taxonomy labels ('{self.return_taxonomy_level}'): "
+                      f"{n_tax_known} known, {len(self.taxonomy_labels) - n_tax_known} unknown (-1).")
             else:
                 self.taxonomy_labels = [0] * len(self.labels)
 
@@ -352,10 +338,8 @@ class DNADataset(Dataset):
                 self.barcodes = [self.barcodes[i] for i in valid]
                 self.labels = [self.labels[i] for i in valid]
                 self.taxonomy_labels = [self.taxonomy_labels[i] for i in valid]
-                print(
-                    f"[DNADataset][ITS-5M] filter_unknown_labels: kept {len(self.barcodes):,} / {n_before:,} "
-                    f"samples with known '{taxonomic_level}' label."
-                )
+                print(f"[DNADataset][ITS-5M] filter_unknown_labels: kept {len(self.barcodes):,} / {n_before:,} "
+                      f"samples with known '{taxonomic_level}' label.")
 
     def __len__(self):
         return len(self.barcodes)
@@ -423,14 +407,7 @@ def _extract_last_hidden_states(output):
 
 
 def representations_from_df(
-    df,
-    target_level,
-    model,
-    tokenizer,
-    dataset_name,
-    mode=None,
-    mask_rate=None,
-    representation_type="tokens",
+    df, target_level, model, tokenizer, dataset_name, mode=None, mask_rate=None, representation_type="tokens",
     use_cls_token=False,
 ):
     """
@@ -480,6 +457,17 @@ def representations_from_df(
     else:
         raise NotImplementedError("Dataset format is not supported. Must be one of CANADA-1.5M or BIOSCAN-5M")
 
+    latent = representations_from_sequences(
+        df["nucleotides"], model, tokenizer, representation_type, use_cls_token=use_cls_token
+    )
+    print(f"There are {len(df)} points in the dataset")
+    print(f"Using representation type: {representation_type}")
+    print(f"Representation shape: {latent.shape}")
+    return latent, y, orders
+
+
+def representations_from_sequences(sequences, model, tokenizer, representation_type="tokens", *, use_cls_token=False):
+    """Return one embedding per sequence, using the evaluation pooling modes."""
     dna_embeddings = []
 
     # Validate that the tokenizer vocabulary contains [CLS] when use_cls_token is True
@@ -495,7 +483,7 @@ def representations_from_df(
     model_device = next(model.parameters()).device
 
     with torch.no_grad():
-        for barcode in df["nucleotides"]:
+        for barcode in sequences:
             x, att_mask = tokenizer(barcode)
 
             # Prepend [CLS] token (ID=2) if the model was trained with use_cls_token.
@@ -600,7 +588,7 @@ def representations_from_df(
                         "(RegisterBertModel). Use 'tokens' for a plain BertModel."
                     )
                 register_states = output.register_hidden_states  # (B, R, D)
-                hidden_states = output.last_hidden_state  # (B, seq_len, D)
+                hidden_states = output.last_hidden_state          # (B, seq_len, D)
 
                 # Exclude CLS (position 0) from sequence tokens
                 seq_mask = att_mask.clone()
@@ -609,13 +597,11 @@ def representations_from_df(
 
                 # Registers always attend (mask = 1)
                 reg_mask = torch.ones(
-                    register_states.shape[0],
-                    register_states.shape[1],
-                    device=att_mask.device,
-                    dtype=att_mask.dtype,
+                    register_states.shape[0], register_states.shape[1],
+                    device=att_mask.device, dtype=att_mask.dtype,
                 )
-                combined = torch.cat([register_states, hidden_states], dim=1)  # (B, R+seq, D)
-                combined_mask = torch.cat([reg_mask, seq_mask], dim=1)  # (B, R+seq)
+                combined = torch.cat([register_states, hidden_states], dim=1)       # (B, R+seq, D)
+                combined_mask = torch.cat([reg_mask, seq_mask], dim=1)              # (B, R+seq)
                 sum_embeddings = (combined * combined_mask.unsqueeze(-1)).sum(1)
                 sum_mask = combined_mask.sum(1, keepdim=True)
                 embedding = sum_embeddings / sum_mask
@@ -629,16 +615,14 @@ def representations_from_df(
                         "(RegisterBertModel). Use 'tokens_with_cls' for a plain BertModel."
                     )
                 register_states = output.register_hidden_states  # (B, R, D)
-                hidden_states = output.last_hidden_state  # (B, seq_len, D)
+                hidden_states = output.last_hidden_state          # (B, seq_len, D)
 
                 reg_mask = torch.ones(
-                    register_states.shape[0],
-                    register_states.shape[1],
-                    device=att_mask.device,
-                    dtype=att_mask.dtype,
+                    register_states.shape[0], register_states.shape[1],
+                    device=att_mask.device, dtype=att_mask.dtype,
                 )
-                combined = torch.cat([register_states, hidden_states], dim=1)  # (B, R+seq, D)
-                combined_mask = torch.cat([reg_mask, att_mask], dim=1)  # (B, R+seq)
+                combined = torch.cat([register_states, hidden_states], dim=1)       # (B, R+seq, D)
+                combined_mask = torch.cat([reg_mask, att_mask], dim=1)              # (B, R+seq)
                 sum_embeddings = (combined * combined_mask.unsqueeze(-1)).sum(1)
                 sum_mask = combined_mask.sum(1, keepdim=True)
                 embedding = sum_embeddings / sum_mask
@@ -652,12 +636,7 @@ def representations_from_df(
 
             dna_embeddings.append(embedding.cpu().numpy())
 
-    print(f"There are {len(df)} points in the dataset")
-    print(f"Using representation type: {representation_type}")
-    latent = np.array(dna_embeddings)
-    latent = np.squeeze(latent, 1)
-    print(f"Representation shape: {latent.shape}")
-    return latent, y, orders
+    return np.squeeze(np.array(dna_embeddings), axis=1)
 
 
 # def representations_from_df(df, target_level, model, tokenizer, dataset_name, mode="nonmask", mask_rate=0.5):
