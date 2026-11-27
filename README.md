@@ -8,7 +8,71 @@ A PyTorch implementation of BarcodeMAE+, a model for enhancing DNA foundation mo
 
 #### Check out our paper (link coming soon)
 
-#### Model checkpoints are available here: (link coming soon)
+## Quick start
+
+Follow [Setup](#setup), then download the encoder checkpoint you want to use.
+Both files are named `checkpoint_encoder.pt`, so save them in separate folders
+if you download both. [Download the checkpoints from Google Drive](https://drive.google.com/drive/folders/1MlclOKRBw9m3TPZVg_iSGMpzOse90-3P?usp=drive_link).
+
+| Checkpoint | Training data | Suggested local path |
+| --- | --- | --- |
+| BIOSCAN-5M | Insect COI barcodes | `checkpoints/bioscan5m/checkpoint_encoder.pt` |
+| Fungal ITS | UNITE+INSD fungal ITS barcodes | `checkpoints/its/checkpoint_encoder.pt` |
+
+Run the example from the repository root. Set `checkpoint_path` to the file
+you downloaded. The example uses the checkpoint's k-mer settings and returns
+two 768-dimensional embeddings from a single forward pass.
+
+```python
+from itertools import product
+
+import torch
+from torchtext.vocab import vocab as build_vocab
+
+from barcodebert.datasets import KmerTokenizer
+from barcodebert.io import load_pretrained_model
+
+checkpoint_path = "checkpoints/bioscan5m/checkpoint_encoder.pt"
+sequence = "ACGTACGTTGCATGCACCTGATCGATGCTACGTAGCTA"
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+model, checkpoint = load_pretrained_model(checkpoint_path, device=device)
+config = checkpoint["config"]
+
+# Rebuild the vocabulary in the same order as during training.
+alphabet = "ACGTN" if getattr(config, "tokenize_n_nucleotide", False) else "ACGT"
+kmers = ["".join(bases) for bases in product(alphabet, repeat=config.k_mer)]
+if "N" in alphabet:
+    kmers.sort(key=lambda kmer: "N" in kmer)
+vocab = build_vocab(dict.fromkeys(kmers, 1), specials=["[MASK]", "[UNK]", "[CLS]"])
+vocab.set_default_index(vocab["[UNK]"])
+tokenizer = KmerTokenizer(
+    config.k_mer, vocab, stride=config.stride, padding=True, max_len=config.max_len
+)
+
+token_ids, token_mask = tokenizer(sequence.upper())
+valid_tokens = token_mask.bool().to(device)
+if not valid_tokens.any():
+    raise ValueError(f"Provide a sequence with at least {config.k_mer} bases.")
+
+# Prepend CLS and add a batch dimension.
+input_ids = torch.cat([token_ids.new_tensor([vocab["[CLS]"]]), token_ids])
+attention_mask = torch.cat([token_mask.new_ones(1), token_mask])
+
+with torch.inference_mode():
+    hidden = model(
+        input_ids=input_ids.unsqueeze(0).to(device),
+        attention_mask=attention_mask.unsqueeze(0).to(device),
+    ).last_hidden_state[0]
+    cls_embedding = hidden[0]
+    mean_embedding = hidden[1:][valid_tokens].mean(dim=0)
+
+print("CLS embedding:", cls_embedding.shape)
+print("Mean token embedding:", mean_embedding.shape)
+```
+
+Mean pooling includes only complete sequence k-mers, excluding CLS and padding.
+The example runs on CPU when CUDA is unavailable.
 
 ## Setup
 
@@ -77,20 +141,9 @@ Download the training + test data (5,230,185 sequences, ~920 MB) directly from Z
 mkdir -p data/ITS-5M && cd data/ITS-5M
 wget -O data.zip "https://zenodo.org/api/records/10946477/files/data.zip/content"
 unzip data.zip
-mv data/* . && rmdir data
 ```
 
-The zip extracts into a nested `data/` subfolder, so the `mv`/`rmdir` above flattens it back into `data/ITS-5M/` directly (matching every `--data-dir ./data/ITS-5M` used throughout this README). This gives you six FASTA files only -- `trainset.fasta`, `trainset_valid.fasta`, and the held-out test sets `knn_its_clean.py` expects (`test1.fasta` = Yeast, `test2.fasta` = Filamentous, `test3.fasta` = MycoAI's own test set). **It does NOT include any `_labels.csv` file** -- neither this Zenodo archive nor [MycoAI's `data/` folder](https://github.com/MycoAI/MycoAI/tree/master/data) on GitHub ships the labels CSVs that `datasets.py` requires next to each FASTA file; build them yourself in the next step.
-
-#### Building the `_labels.csv` files
-
-`barcodebert/datasets.py`'s ITS-5M loader requires a `<name>_labels.csv` next to every FASTA file (`phylum,class,order,family,genus,species`, integer-encoded, with `9999999` marking a value absent from the training vocabulary) and raises `FileNotFoundError` if it's missing. These are generated with `data/build_its_labels.py`, which fits a `TaxonEncoder` on `trainset.fasta` only (so the vocabulary is the training vocabulary) and applies that same encoder to every other file -- this is what makes species/genera absent from training collapse to `9999999` instead of getting their own index, which must not happen per-file or train/test comparisons become meaningless:
-
-```shell
-python data/build_its_labels.py --data-dir data/ITS-5M
-```
-
-This writes `trainset_labels.csv`, `trainset_valid_labels.csv`, `test1_labels.csv`, `test2_labels.csv`, and `test3_labels.csv` into `data/ITS-5M/`. Verified byte-for-byte identical (`pandas.DataFrame.equals`) against the labels used to produce the paper's results.
+This should give you `trainset.fasta` / `trainset_labels.csv` and the held-out test sets `knn_its_clean.py` expects (`test1.fasta` = Yeast, `test2.fasta` = Filamentous, `test3.fasta` = MycoAI's own test set — check the archive's contents against [MycoAI's `data/` folder](https://github.com/MycoAI/MycoAI/tree/master/data) if any are missing).
 
 Optionally, run `data/preprocess_its.py` to apply the BarcodeMamba+-style filtering (drop duplicate sequence-label pairs, outlier-length sequences, sequences with >5% ambiguous bases, and rare labels — see the script's docstring for the full recipe).
 
@@ -106,44 +159,13 @@ python barcodebert/analyze_its_overlap.py \
 
 This also prints the train/test overlap breakdown per test set (species/genus/barcode overlap, exact vs. substring duplicates) used for the paper's overlap audit. Pass `--include-leaked` to export the *non*-deduplicated counterpart of the same task files instead (same task definitions, but without excluding duplicate specimens), if you want to compare against the deduplicated numbers.
 
-#### Exporting standalone deduplicated test sets
-
-To share just the specimens actually used for genus-level evaluation (e.g. with a collaborator, without handing over the full dataset), `data/export_dedup_test_sets.py` filters `test1.fasta`/`test2.fasta` and their `_labels.csv` down to the `task == "genus_level"` ids from the task CSVs above:
-
-```shell
-python data/export_dedup_test_sets.py \
-  --data-dir ./data/ITS-5M \
-  --tasks-dir ./data/ITS-5M/tasks \
-  --out-dir ./data/ITS-5M/dedup_exports
-```
-
-Produces `test1_yeast_dedup_genus_level.fasta` (526 sequences) and `test2_filamentous_dedup_genus_level.fasta` (3,136 sequences) — matching the paper's reported counts exactly.
-
-## Quick start
-
-Load a pretrained checkpoint and run evaluation directly.
-
-### Load a checkpoint
-
-```python
-import torch
-from barcodebert.io import load_pretrained_model
-
-device = "cuda" if torch.cuda.is_available() else "cpu"
-model, ckpt = load_pretrained_model(
-    "model_checkpoints/bioscan5m_best.pt", device=device
-)
-```
-
-This prints the checkpoint's architecture and training diagnostics (encoder-decoder vs. encoder-only, CLS/Jumbo config, epochs trained) and returns the ready-to-use encoder plus the raw checkpoint dict.
-
-### Run evaluation
+## Run evaluation
 
 Best BIOSCAN-5M configuration (encoder-decoder MAE-LM + CLS + cross-entropy genus classification, `cls` representation, similarity-weighted softmax KNN voting):
 
 ```shell
 python barcodebert/knn_probing.py \
-  --pretrained-checkpoint model_checkpoints/bioscan5m_best.pt \
+  --pretrained-checkpoint checkpoints/bioscan5m/checkpoint_encoder.pt \
   --data-dir ./data/ \
   --dataset BIOSCAN-5M \
   --representation_type cls \
@@ -156,7 +178,7 @@ Best fungal ITS / UNITE+INSD configuration (encoder-decoder MAE-LM + CLS + binar
 
 ```shell
 python barcodebert/knn_its_clean.py \
-  --pretrained-checkpoint model_checkpoints/its_best.pt \
+  --pretrained-checkpoint checkpoints/its/checkpoint_encoder.pt \
   --data-dir ./data/ITS-5M/ \
   --tasks-dir ./data/ITS-5M/tasks/ \
   --representation-type cls \
@@ -204,7 +226,7 @@ python barcodebert/pretraining.py \
   --checkpoint_maelm model_checkpoints/BIOSCAN-5M/maelm_cls_ce/checkpoint_encoder.pt
 ```
 
-For `--arch maelm` checkpoints, evaluation (Quick start / `knn_probing.py`) should point at the `--checkpoint_maelm` encoder-only file, not `--checkpoint`. For `--arch transformer`, use `--checkpoint` directly (no decoder to strip).
+For `--arch maelm` checkpoints, evaluation (`knn_probing.py`) should point at the `--checkpoint_maelm` encoder-only file, not `--checkpoint`. For `--arch transformer`, use `--checkpoint` directly (no decoder to strip).
 
 ### Other configurations
 
@@ -316,27 +338,7 @@ python barcodebert/knn_its_barcodemamba.py \
 
 ### BarcodeBERT
 
-BarcodeBERT is the same architecture family as BarcodeMAE+ (this repo, prior work) — an encoder-only model with no CLS token, so it uses the `tokens` representation type rather than `cls`. Its checkpoint is evaluated the same way as any of our own checkpoints, just with `--pretrained-checkpoint` pointed at the BarcodeBERT checkpoint. Table 3 reports two BarcodeBERT variants (pretrained on CANADA-1.5M vs. BIOSCAN-5M); Table 4 evaluates the CANADA-1.5M variant zero-shot on ITS:
-
-```shell
-# BIOSCAN-5M
-python barcodebert/knn_probing.py \
-  --pretrained-checkpoint path/to/barcodebert_checkpoint.pt \
-  --data-dir ./data/BIOSCAN-5M \
-  --dataset BIOSCAN-5M \
-  --representation_type tokens \
-  --knn-weights softmax --temperature 0.02 \
-  --n-neighbors 1 3 5 7 10 15 20 25 50
-
-# Fungal ITS / UNITE+INSD
-python barcodebert/knn_its_clean.py \
-  --pretrained-checkpoint path/to/barcodebert_checkpoint.pt \
-  --data-dir ./data/ITS-5M \
-  --tasks-dir ./data/ITS-5M/tasks \
-  --representation-type tokens \
-  --knn-weights softmax --temperature 0.02 \
-  --n-neighbors 1 3 5 7 10 15 20 25 50
-```
+BarcodeBERT is the same architecture family as BarcodeMAE+ (this repo, prior work), so its checkpoint is evaluated the same way as any of our own checkpoints — just point `--pretrained-checkpoint` at the BarcodeBERT checkpoint in `knn_probing.py` / `knn_its_clean.py` (see [Run evaluation](#run-evaluation)).
 
 ## Citation
 
