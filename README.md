@@ -10,84 +10,53 @@ A PyTorch implementation of BarcodeMAE+, a model for enhancing DNA foundation mo
 
 ## Quick start
 
-Follow [Setup](#setup), then download the encoder checkpoint you want to use [Download the checkpoints from Google Drive](https://drive.google.com/drive/folders/1MlclOKRBw9m3TPZVg_iSGMpzOse90-3P?usp=drive_link).
+### 1. Clone and install
 
-| Checkpoint | Training data | Suggested local path |
-| --- | --- | --- |
-| BIOSCAN-5M | Insect COI barcodes | `checkpoints/bioscan5m/checkpoint_encoder.pt` |
-| Fungal ITS | UNITE+INSD fungal ITS barcodes | `checkpoints/its/checkpoint_encoder.pt` |
-
-Run the example from the repository root. Set `checkpoint_path` to the file
-you downloaded. The example uses the checkpoint's k-mer settings and returns
-two 768-dimensional embeddings from a single forward pass.
-
-```python
-from itertools import product
-
-import torch
-from torchtext.vocab import vocab as build_vocab
-
-from barcodebert.datasets import KmerTokenizer
-from barcodebert.io import load_pretrained_model
-
-checkpoint_path = "checkpoints/bioscan5m/checkpoint_encoder.pt"
-sequence = "ACGTACGTTGCATGCACCTGATCGATGCTACGTAGCTA"
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-model, checkpoint = load_pretrained_model(checkpoint_path, device=device)
-config = checkpoint["config"]
-
-# Rebuild the vocabulary in the same order as during training.
-alphabet = "ACGTN" if getattr(config, "tokenize_n_nucleotide", False) else "ACGT"
-kmers = ["".join(bases) for bases in product(alphabet, repeat=config.k_mer)]
-if "N" in alphabet:
-    kmers.sort(key=lambda kmer: "N" in kmer)
-vocab = build_vocab(dict.fromkeys(kmers, 1), specials=["[MASK]", "[UNK]", "[CLS]"])
-vocab.set_default_index(vocab["[UNK]"])
-tokenizer = KmerTokenizer(
-    config.k_mer, vocab, stride=config.stride, padding=True, max_len=config.max_len
-)
-
-token_ids, token_mask = tokenizer(sequence.upper())
-valid_tokens = token_mask.bool().to(device)
-if not valid_tokens.any():
-    raise ValueError(f"Provide a sequence with at least {config.k_mer} bases.")
-
-# Prepend CLS and add a batch dimension.
-input_ids = torch.cat([token_ids.new_tensor([vocab["[CLS]"]]), token_ids])
-attention_mask = torch.cat([token_mask.new_ones(1), token_mask])
-
-with torch.inference_mode():
-    hidden = model(
-        input_ids=input_ids.unsqueeze(0).to(device),
-        attention_mask=attention_mask.unsqueeze(0).to(device),
-    ).last_hidden_state[0]
-    cls_embedding = hidden[0]
-    mean_embedding = hidden[1:][valid_tokens].mean(dim=0)
-
-print("CLS embedding:", cls_embedding.shape)
-print("Mean token embedding:", mean_embedding.shape)
-```
-
-Mean pooling includes only complete sequence k-mers, excluding CLS and padding.
-The example runs on CPU when CUDA is unavailable.
-
-## Setup
-
-0. Clone this repository and create an environment (Python 3.10+; developed and tested on 3.11)
-
-```shell
-git clone <this-repo-url>
+```bash
+git clone https://github.com/msafari18/BarcodeMAE-plus.git
 cd BarcodeMAE-plus
 python3.11 -m venv .venv
 source .venv/bin/activate
-```
-
-1. Install the required libraries
-
-```shell
 pip install -r requirements.txt
 pip install -e .
+```
+
+### 2. Download a checkpoint
+
+Choose the checkpoint for your barcodes and save it at the corresponding path
+below. [Download the checkpoints from Google Drive](https://drive.google.com/drive/folders/1MlclOKRBw9m3TPZVg_iSGMpzOse90-3P?usp=drive_link).
+
+| Checkpoint | Suggested local path |
+| --- | --- |
+| BIOSCAN-5M (insect COI) | `checkpoints/bioscan5m/checkpoint_encoder.pt` |
+| UNITE+INSD (fungal ITS) | `checkpoints/its/checkpoint_encoder.pt` |
+
+### 3. Extract embeddings
+
+Run this from the repository root. Set `checkpoint_path` to your downloaded
+file. Use `"cls"` for the CLS embedding or `"tokens"` to average sequence
+tokens, excluding CLS and padding.
+
+```python
+import torch
+
+from barcodebert.datasets import build_kmer_tokenizer, representations_from_sequences
+from barcodebert.io import load_pretrained_model
+
+checkpoint_path = "checkpoints/bioscan5m/checkpoint_encoder.pt"
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model, checkpoint = load_pretrained_model(checkpoint_path, device=device)
+cfg = checkpoint["config"]
+tokenizer = build_kmer_tokenizer(
+    cfg.k_mer, cfg.stride, cfg.max_len, use_cls_token=cfg.use_cls_token,
+    tokenize_n_nucleotide=getattr(cfg, "tokenize_n_nucleotide", False),
+)
+
+sequences = ["ACGTACGTTGCATGCACCTGATCGATGCTACGTAGCTA"]
+embeddings = representations_from_sequences(
+    sequences, model, tokenizer, "cls", use_cls_token=cfg.use_cls_token,
+)
+print(embeddings.shape)  # (1, 768)
 ```
 
 ## Preparing the data
