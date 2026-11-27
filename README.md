@@ -10,9 +10,7 @@ A PyTorch implementation of BarcodeMAE+, a model for enhancing DNA foundation mo
 
 ## Quick start
 
-Follow [Setup](#setup), then download the encoder checkpoint you want to use.
-Both files are named `checkpoint_encoder.pt`, so save them in separate folders
-if you download both. [Download the checkpoints from Google Drive](https://drive.google.com/drive/folders/1MlclOKRBw9m3TPZVg_iSGMpzOse90-3P?usp=drive_link).
+Follow [Setup](#setup), then download the encoder checkpoint you want to use [Download the checkpoints from Google Drive](https://drive.google.com/drive/folders/1MlclOKRBw9m3TPZVg_iSGMpzOse90-3P?usp=drive_link).
 
 | Checkpoint | Training data | Suggested local path |
 | --- | --- | --- |
