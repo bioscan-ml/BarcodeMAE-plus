@@ -24,7 +24,7 @@ pip install -e .
 ### 2. Download a checkpoint
 
 Choose the checkpoint for your barcodes and save it at the corresponding path
-below. [Download the checkpoints from Google Drive](https://drive.google.com/drive/folders/1MlclOKRBw9m3TPZVg_iSGMpzOse90-3P?usp=drive_link).
+below. [Download the checkpoints from Google Drive](https://drive.google.com/drive/folders/1MlclOKRBw9m3TPZVg_iSGMpzOse90-3P?usp=sharing).
 
 | Checkpoint | Suggested local path |
 | --- | --- |
